@@ -138,6 +138,23 @@ def is_fail_armed_and_clear(db: Database) -> bool:
         return armed
 
 
+class OrderSuperseded(RuntimeError):
+    """旧核对晚到：它取样之后已有更新的单据发出生效，禁止再替换当前单。"""
+
+    def __init__(self, expected_max_seq: int, current_max_seq: int) -> None:
+        super().__init__(
+            f"reconcile superseded: expected max order seq {expected_max_seq}, "
+            f"but current max is {current_max_seq}"
+        )
+        self.expected_max_seq = expected_max_seq
+        self.current_max_seq = current_max_seq
+
+
+def current_max_seq(db: Database) -> int:
+    with db.read_tx() as conn:
+        return int(conn.execute("SELECT COALESCE(MAX(seq),0) AS s FROM orders").fetchone()["s"])
+
+
 def insert_order(
     db: Database,
     *,
@@ -145,15 +162,23 @@ def insert_order(
     store_versions: dict[str, int],
     diffs: list[dict[str, Any]],
     read_stats: dict[str, Any],
+    expected_max_seq: int | None = None,
 ) -> dict[str, Any]:
-    """新单与名单在同一事务内一并替换；active_order_id 原子指向新单。"""
+    """新单与名单在同一事务内一并替换；active_order_id 原子指向新单。
+
+    expected_max_seq 是本次核对“开始/取样确认”时观察到的最大单号；发单事务内
+    复查未变才允许插入，保证晚结束的旧核对不能换掉其间已生效的更新报价单。
+    """
     if is_fail_armed_and_clear(db):
         # 模拟发单失败：开关已在独立事务清掉，这里直接抛错，绝不写单
         raise RuntimeError("simulated order issuance failure (drill_fail_next_order)")
 
     with db.tx() as conn:
-        seq_row = conn.execute("SELECT COALESCE(MAX(seq),0)+1 AS s FROM orders").fetchone()
-        seq = int(seq_row["s"])
+        max_seq = int(conn.execute("SELECT COALESCE(MAX(seq),0) AS s FROM orders").fetchone()["s"])
+        if expected_max_seq is not None and max_seq != int(expected_max_seq):
+            # 回滚本事务，当前 active 单与名单原封不动
+            raise OrderSuperseded(int(expected_max_seq), max_seq)
+        seq = max_seq + 1
         order_id = f"ORD-{seq:06d}"
         ts = now_iso()
         cols = [

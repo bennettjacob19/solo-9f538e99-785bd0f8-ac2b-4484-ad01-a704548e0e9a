@@ -41,6 +41,11 @@ class Settings:
         self.allow_reset = _bool("ALLOW_RESET", True)
         self.snapshot_ttl_seconds = float(os.getenv("SNAPSHOT_TTL", "300"))
         self.peer_timeout = float(os.getenv("PEER_TIMEOUT", "20"))
+        # 跨边“同一时点”取样：最多重采样轮数与总时限。
+        # 典型交错（两边各写一次后停写 / 门店不动而中心连写）1~2 轮即可确认。
+        self.sample_max_rounds = int(os.getenv("SAMPLE_MAX_ROUNDS", "30"))
+        self.sample_deadline_seconds = float(os.getenv("SAMPLE_DEADLINE", "8"))
+        self.sample_retry_backoff = float(os.getenv("SAMPLE_RETRY_BACKOFF", "0.01"))
 
     def peer_url(self, side: str) -> str:
         side = "central" if side in ("central", "center") else "store"

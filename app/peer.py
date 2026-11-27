@@ -14,7 +14,8 @@ _client: httpx.Client | None = None
 def client() -> httpx.Client:
     global _client
     if _client is None:
-        _client = httpx.Client(timeout=settings.peer_timeout)
+        timeout = httpx.Timeout(settings.peer_timeout, connect=min(5.0, settings.peer_timeout))
+        _client = httpx.Client(timeout=timeout)
     return _client
 
 
@@ -53,6 +54,11 @@ def open_snapshot(base_url: str, side: str) -> dict[str, Any]:
     return _request("POST", f"{base_url}/internal/snapshots", side=side)
 
 
+def get_versions(base_url: str, side: str) -> dict[str, Any]:
+    """对方“当前最新已提交”版本（新读事务），用于同一时点夹逼确认。"""
+    return _request("GET", f"{base_url}/internal/versions", side=side, retries=1)
+
+
 def snapshot_batch(
     base_url: str, side: str, snapshot_id: str, keys: list[dict[str, Any]]
 ) -> dict[str, Any]:
@@ -64,11 +70,22 @@ def snapshot_batch(
     )
 
 
-def close_snapshot(base_url: str, side: str, snapshot_id: str) -> None:
+def snapshot_stats(base_url: str, side: str, snapshot_id: str) -> dict[str, Any] | None:
     try:
-        _request("POST", f"{base_url}/internal/snapshots/{snapshot_id}/close", side=side, retries=0)
+        return _request(
+            "GET", f"{base_url}/internal/snapshots/{snapshot_id}/stats", side=side, retries=0
+        )
     except PeerError:
-        pass
+        return None
+
+
+def close_snapshot(base_url: str, side: str, snapshot_id: str) -> dict[str, Any] | None:
+    try:
+        return _request(
+            "POST", f"{base_url}/internal/snapshots/{snapshot_id}/close", side=side, retries=0
+        )
+    except PeerError:
+        return None
 
 
 # ---------- products / versions ----------

@@ -126,13 +126,16 @@ def now_iso() -> str:
 
 
 class Snapshot:
-    __slots__ = ("sid", "conn", "lock", "opened_at")
+    __slots__ = ("sid", "conn", "lock", "opened_at", "reads", "empty_reads")
 
     def __init__(self, sid: str, conn: sqlite3.Connection) -> None:
         self.sid = sid
         self.conn = conn
         self.lock = threading.Lock()
         self.opened_at = time.time()
+        # 该快照会话上“实际执行过”的摘要点查条数（含 HTTP 重试导致的重复执行、查空）
+        self.reads = 0
+        self.empty_reads = 0
 
 
 class Database:
@@ -271,15 +274,18 @@ class Database:
             raise TimeoutError(f"snapshot expired: {sid}")
         return snap
 
-    def close_snapshot(self, sid: str) -> None:
+    def close_snapshot(self, sid: str) -> dict[str, int] | None:
         with self._snap_registry_lock:
             snap = self._snapshots.pop(sid, None)
         if snap is not None:
+            stats = {"snapshot_reads": int(snap.reads), "snapshot_empty_reads": int(snap.empty_reads)}
             try:
                 snap.conn.rollback()  # 只读事务，rollback 即结束
                 snap.conn.close()
             except sqlite3.Error:
                 pass
+            return stats
+        return None
 
     def _reap_snapshots(self) -> None:
         now = time.time()

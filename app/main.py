@@ -60,9 +60,19 @@ async def reconcile_error_handler(_: Request, exc: orchestrator.ReconcileError):
 
 @app.exception_handler(peer.PeerError)
 async def peer_error_handler(_: Request, exc: peer.PeerError):
+    # 对端应用层错误（如核对 400/409/500）：原样保留状态码与响应体，
+    # 使门店端口转发的 /reconcile 与中心端口行为一致。
+    if (
+        exc.status_code is not None
+        and 400 <= int(exc.status_code) < 600
+        and isinstance(exc.body, dict)
+        and exc.body.get("error")
+    ):
+        return JSONResponse(status_code=int(exc.status_code), content=exc.body)
     return JSONResponse(
         status_code=502,
-        content={"ok": False, "error": "peer_unavailable", "detail": str(exc), "side": exc.side, "peer_status": exc.status_code, "peer_body": exc.body},
+        content={"ok": False, "error": "peer_unavailable", "detail": str(exc), "side": exc.side,
+                 "peer_status": exc.status_code, "peer_body": exc.body},
     )
 
 
@@ -336,7 +346,12 @@ def internal_freshness(since_user_seq: int = Query(0)):
     return service.freshness(db, since_user_seq)
 
 
-# ---------------------------------------------------------------- internal: snapshots
+@app.get("/internal/versions", tags=["90-内部"], include_in_schema=False)
+def internal_versions():
+    # 当前最新已提交版本（独立新读事务），供核对做“同一时点”夹逼
+    return {"role": settings.role, **db.versions()}
+
+
 @app.post("/internal/snapshots", tags=["90-内部"], include_in_schema=False)
 def open_snapshot():
     return db.open_snapshot()
@@ -354,8 +369,38 @@ def snapshot_batch(sid: str, body: dict[str, Any] = Body(...)):
     from . import digests
     with snap.lock:
         items = [digests.read_digest(snap.conn, int(k["level"]), str(k["prefix"])) for k in keys]
-    empty = sum(1 for it in items if not it["found"])
-    return {"items": items, "reads": len(keys), "empty_reads": empty}
+        empty = sum(1 for it in items if not it["found"])
+        # 服务端累计实读：HTTP 重试导致同一批被再次执行时也会如实累加
+        snap.reads += len(keys)
+        snap.empty_reads += empty
+        total_reads = snap.reads
+        total_empty = snap.empty_reads
+    return {
+        "items": items,
+        "reads": len(keys),
+        "empty_reads": empty,
+        "batch_reads": len(keys),
+        "snapshot_reads": total_reads,
+        "snapshot_empty_reads": total_empty,
+    }
+
+
+@app.get("/internal/snapshots/{sid}/stats", tags=["90-内部"], include_in_schema=False)
+def snapshot_stats(sid: str):
+    try:
+        snap = db.snapshot(sid)
+    except KeyError:
+        return JSONResponse(status_code=404, content={"ok": False, "error": "snapshot_not_found"})
+    except TimeoutError:
+        return JSONResponse(status_code=410, content={"ok": False, "error": "snapshot_expired"})
+    with snap.lock:
+        return {
+            "snapshot_id": sid,
+            "snapshot_reads": snap.reads,
+            "snapshot_empty_reads": snap.empty_reads,
+            "reads": snap.reads,
+            "empty_reads": snap.empty_reads,
+        }
 
 
 @app.post("/internal/snapshots/{sid}/products", tags=["90-内部"], include_in_schema=False)
@@ -380,8 +425,8 @@ def product_to_dict_local(row, side):
 
 @app.post("/internal/snapshots/{sid}/close", tags=["90-内部"], include_in_schema=False)
 def close_snapshot(sid: str):
-    db.close_snapshot(sid)
-    return {"ok": True}
+    stats = db.close_snapshot(sid)
+    return {"ok": True, **(stats or {"snapshot_reads": 0, "snapshot_empty_reads": 0})}
 
 
 # ---------------------------------------------------------------- internal: repair / orders

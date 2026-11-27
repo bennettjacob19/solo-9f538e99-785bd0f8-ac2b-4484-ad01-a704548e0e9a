@@ -2,6 +2,8 @@
 crash-safe resume/confirm, lost-ACK drill, and cashier source routing."""
 from __future__ import annotations
 
+import sqlite3
+import time
 from typing import Any
 
 from . import digests, orders, peer, service
@@ -29,31 +31,58 @@ class _Budget(Exception):
     pass
 
 
+class _SnapshotGone(Exception):
+    """钉住的快照在读取途中失效/丢失（TTL、对端重启），需要重新取样。"""
+
+
 # ---------------------------------------------------------------- readers
 class LocalReader:
     side = "central"
+    remote = False
 
-    def __init__(self) -> None:
+    def __init__(self, dbobj: Any = None) -> None:
+        self._db = dbobj or db
         self.snapshot_id: str | None = None
+        # 整个核对请求（含多轮取样/重试）累计的摘要实读条数
         self.reads = 0
         self.empty_reads = 0
         self.info: dict[str, Any] = {}
 
     def open(self) -> dict[str, Any]:
-        self.info = db.open_snapshot()
+        self.info = self._db.open_snapshot()
         self.snapshot_id = self.info["snapshot_id"]
         return self.info
 
+    def reopen(self) -> dict[str, Any]:
+        self._discard_snapshot()
+        return self.open()
+
+    def version_now(self) -> dict[str, Any]:
+        """当前最新已提交版本（新读事务），用于夹逼，不计摘要读数。"""
+        return self._db.versions()
+
     def batch(self, keys: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        snap = db.snapshot(self.snapshot_id)  # may raise KeyError/Timeout
+        try:
+            snap = self._db.snapshot(self.snapshot_id)  # may raise KeyError/Timeout
+        except (KeyError, TimeoutError) as exc:
+            raise _SnapshotGone(str(exc)) from exc
         with snap.lock:
-            items = [digests.read_digest(snap.conn, int(k["level"]), str(k["prefix"])) for k in keys]
+            try:
+                items = [digests.read_digest(snap.conn, int(k["level"]), str(k["prefix"])) for k in keys]
+            except sqlite3.Error as exc:  # pragma: no cover - defensive
+                raise _SnapshotGone(str(exc)) from exc
+            n_empty = sum(1 for it in items if not it["found"])
+            snap.reads += len(keys)
+            snap.empty_reads += n_empty
         self.reads += len(keys)
-        self.empty_reads += sum(1 for it in items if not it["found"])
+        self.empty_reads += n_empty
         return items
 
     def products(self, ids: list[int]) -> dict[str, dict[str, Any]]:
-        snap = db.snapshot(self.snapshot_id)
+        try:
+            snap = self._db.snapshot(self.snapshot_id)
+        except (KeyError, TimeoutError) as exc:
+            raise _SnapshotGone(str(exc)) from exc
         out: dict[str, dict[str, Any]] = {}
         with snap.lock:
             for pid in ids:
@@ -61,44 +90,101 @@ class LocalReader:
                 out[str(pid)] = product_to_dict(row, side=self.side)
         return out
 
-    def close(self) -> None:
+    def _discard_snapshot(self) -> None:
         if self.snapshot_id:
-            db.close_snapshot(self.snapshot_id)
+            self._db.close_snapshot(self.snapshot_id)
+            self.snapshot_id = None
+
+    def close(self) -> None:
+        self._discard_snapshot()
 
 
 class HttpReader:
+    remote = True
+
     def __init__(self, side: str, base_url: str) -> None:
         self.side = side
         self.base_url = base_url
         self.snapshot_id: str | None = None
+        # 对外的整个请求累计值（已结束快照 + 当前快照服务端累计）
         self.reads = 0
         self.empty_reads = 0
         self.info: dict[str, Any] = {}
+        self._base_reads = 0
+        self._base_empty = 0
+        self._live_reads = 0
+        self._live_empty = 0
 
     def open(self) -> dict[str, Any]:
         self.info = peer.open_snapshot(self.base_url, self.side)
         self.snapshot_id = self.info["snapshot_id"]
+        self._live_reads = 0
+        self._live_empty = 0
+        self._sync_totals()
         return self.info
 
+    def reopen(self) -> dict[str, Any]:
+        self._discard_snapshot()
+        return self.open()
+
+    def version_now(self) -> dict[str, Any]:
+        return peer.get_versions(self.base_url, self.side)
+
+    def _sync_totals(self) -> None:
+        self.reads = self._base_reads + self._live_reads
+        self.empty_reads = self._base_empty + self._live_empty
+
     def batch(self, keys: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        data = peer.snapshot_batch(self.base_url, self.side, self.snapshot_id, keys)
+        try:
+            data = peer.snapshot_batch(self.base_url, self.side, self.snapshot_id, keys)
+        except peer.PeerError as exc:
+            if exc.status_code in (404, 410):
+                raise _SnapshotGone(str(exc)) from exc
+            raise
         items = data.get("items", [])
-        self.reads += int(data.get("reads", len(keys)))
-        self.empty_reads += int(data.get("empty_reads", 0))
+        if "snapshot_reads" in data:
+            # 以服务端快照累计为准：HTTP 重试造成的重复执行也计入
+            self._live_reads = int(data["snapshot_reads"])
+            self._live_empty = int(data.get("snapshot_empty_reads", self._live_empty))
+        else:  # 兼容旧对端
+            self._live_reads += int(data.get("reads", len(keys)))
+            self._live_empty += int(data.get("empty_reads", 0))
+        self._sync_totals()
         return items
 
     def products(self, ids: list[int]) -> dict[str, dict[str, Any]]:
-        data = peer._request(
-            "POST",
-            f"{self.base_url}/internal/snapshots/{self.snapshot_id}/products",
-            side=self.side,
-            json={"ids": ids},
-        )
+        try:
+            data = peer._request(
+                "POST",
+                f"{self.base_url}/internal/snapshots/{self.snapshot_id}/products",
+                side=self.side,
+                json={"ids": ids},
+            )
+        except peer.PeerError as exc:
+            if exc.status_code in (404, 410):
+                raise _SnapshotGone(str(exc)) from exc
+            raise
         return data.get("items", {})
 
+    def _discard_snapshot(self) -> None:
+        if not self.snapshot_id:
+            return
+        sid = self.snapshot_id
+        final = peer.close_snapshot(self.base_url, self.side, sid)
+        if isinstance(final, dict) and "snapshot_reads" in final:
+            live_reads = int(final["snapshot_reads"])
+            live_empty = int(final.get("snapshot_empty_reads", self._live_empty))
+        else:
+            live_reads, live_empty = self._live_reads, self._live_empty
+        self._base_reads += live_reads
+        self._base_empty += live_empty
+        self._live_reads = 0
+        self._live_empty = 0
+        self.snapshot_id = None
+        self._sync_totals()
+
     def close(self) -> None:
-        if self.snapshot_id:
-            peer.close_snapshot(self.base_url, self.side, self.snapshot_id)
+        self._discard_snapshot()
 
 
 # ---------------------------------------------------------------- reconcile
@@ -109,82 +195,209 @@ def _child_keys(level: int, prefix: str) -> list[dict[str, Any]]:
     return [{"level": child_level, "prefix": prefix + c} for c in digests.HEX]
 
 
+def _pair_batch(central: "LocalReader", store: "HttpReader", keys: list[dict[str, Any]]):
+    """两边同一批摘要点查；发前做硬预算检查，保证实读条数合计 <=512。"""
+    n = len(keys)
+    used = central.reads + store.reads
+    if used + 2 * n > DIGEST_READ_BUDGET:
+        raise _Budget()
+    ci = central.batch(keys)
+    # central 已读 n 条；确认还给 store 留足 n 条预算，不超额发起读取
+    if central.reads + store.reads + n > DIGEST_READ_BUDGET:
+        raise _Budget()
+    si = store.batch(keys)
+    if central.reads + store.reads > DIGEST_READ_BUDGET:
+        raise _Budget()
+    return ci, si
+
+
+def _establish_sample(central: "LocalReader", store: "HttpReader") -> tuple[dict, dict, dict]:
+    """取得一对“可证明曾在同一时刻同时存在”的两边已提交快照版本。
+
+    夹逼协议（只依赖因果先后与版本单调，不需要跨边时钟）：
+      1. 先开中心快照 C(cv)，再开门店快照 S(sv)；
+      2. 再读中心当前版本：若仍为 cv，说明中心从开快照到此刻未提交，
+         覆盖门店快照建立时刻 -> (cv,sv) 当时同时存在；
+      3. 若中心已前进而门店仍为 sv，则以门店为稳定锚：重开中心快照 C(cv2)，
+         再复查门店仍为 sv -> 门店稳定区间覆盖 C(cv2) 建立时刻 -> (cv2,sv) 成立；
+      4. 两边都在窗口内前进 -> 整轮重采样，直到两边各写一次后停写即收敛；
+         门店不动、中心连写时第 3 步每轮都成立，不要求中心停写。
+    """
+    trace: dict[str, Any] = {"rounds": 0, "path": [], "same_point_confirmed": False}
+    deadline = time.monotonic() + settings.sample_deadline_seconds
+    max_rounds = max(1, settings.sample_max_rounds)
+
+    cinfo = central.reopen()
+    sinfo = store.reopen()
+
+    while True:
+        trace["rounds"] += 1
+        cv = int(cinfo["global_version"])
+        sv = int(sinfo["global_version"])
+
+        # (2) 中心自快照以来没有新提交 -> 覆盖门店快照时点
+        c_now = central.version_now()
+        if int(c_now["global_version"]) == cv:
+            trace["same_point_confirmed"] = True
+            trace["confirmed_by"] = "central_stable_bracket"
+            trace["central_version"] = cv
+            trace["store_version"] = sv
+            trace["path"].append(f"r{trace['rounds']}:central_stable")
+            return central.info, store.info, trace
+
+        # 中心已前进；看看门店能否当稳定锚
+        s_now = store.version_now()
+        if int(s_now["global_version"]) == sv:
+            cinfo = central.reopen()  # 在门店稳定区间内重新取中心
+            s_end = store.version_now()
+            if int(s_end["global_version"]) == sv:
+                trace["same_point_confirmed"] = True
+                trace["confirmed_by"] = "store_anchor_bracket"
+                trace["central_version"] = int(cinfo["global_version"])
+                trace["store_version"] = sv
+                trace["path"].append(f"r{trace['rounds']}:store_anchor")
+                return central.info, store.info, trace
+            trace["path"].append(f"r{trace['rounds']}:store_moved_in_bracket")
+        else:
+            trace["path"].append(f"r{trace['rounds']}:both_moved")
+
+        if trace["rounds"] >= max_rounds or time.monotonic() >= deadline:
+            stats = _read_stats(central, store, trace)
+            current = orders.load_order(db)
+            raise ReconcileError(
+                "same_point_unconfirmed",
+                f"在 {max_rounds} 轮/{settings.sample_deadline_seconds}s 内无法确认两边的同一时点，"
+                "已中止核对，当前单及收银名单保留",
+                status_code=409,
+                extra={
+                    **stats,
+                    "ok": False,
+                    "issued": False,
+                    "order": current,
+                    "current_order": current,
+                    "same_point_confirmed": False,
+                    "error_aliases": ["snapshot_not_joint", "consistency_unconfirmed", "retry_reconcile"],
+                },
+            )
+
+        time.sleep(settings.sample_retry_backoff)
+        cinfo = central.reopen()
+        sinfo = store.reopen()
+
+
+def _digest_scan(central: "LocalReader", store: "HttpReader"):
+    """在已确认一致时点的快照对上做 DFS，返回差异叶对应的商品与两边快照值。"""
+    leaf_prefixes: list[str] = []
+    root_key = [{"level": 0, "prefix": ""}]
+    cr0, sr0 = _pair_batch(central, store, root_key)
+    cr, sr = cr0[0], sr0[0]
+
+    def drill(level: int, prefix: str, ch: dict[str, Any], sh: dict[str, Any]) -> None:
+        if len(leaf_prefixes) > MAX_DIFFERENCES:
+            raise _TooMany(len(leaf_prefixes), [int(p, 16) + 1 for p in leaf_prefixes])
+        if ch["hash"] == sh["hash"]:
+            return
+        keys = _child_keys(level, prefix)
+        ci, si = _pair_batch(central, store, keys)
+        if level == 2:
+            for a, b in zip(ci, si):
+                if a["hash"] != b["hash"]:
+                    leaf_prefixes.append(a["prefix"])
+            if len(leaf_prefixes) > MAX_DIFFERENCES:
+                raise _TooMany(len(leaf_prefixes), [int(p, 16) + 1 for p in leaf_prefixes])
+            return
+        for a, b in zip(ci, si):
+            if a["hash"] != b["hash"]:
+                drill(level + 1, a["prefix"], a, b)
+                if len(leaf_prefixes) > MAX_DIFFERENCES:
+                    raise _TooMany(len(leaf_prefixes), [int(p, 16) + 1 for p in leaf_prefixes])
+
+    drill(0, "", cr, sr)
+
+    product_ids = sorted({int(p, 16) + 1 for p in leaf_prefixes})
+    # 同一对快照内取两边商品实值，保证摘要、名单、单据取值同一时点
+    c_products = central.products(product_ids) if product_ids else {}
+    s_products = store.products(product_ids) if product_ids else {}
+    return product_ids, c_products, s_products
+
+
 def run_reconcile(*, issue: bool = True) -> dict[str, Any]:
     if settings.role != "central":
         # 任意一边的 /reconcile 都可用：门店侧直接转发给中心编排
         return peer._request("POST", f"{settings.central_url}/reconcile?issue={'true' if issue else 'false'}",
                               side="central", retries=1)
 
+    # 发单栅栏基线：本次核对开始前的最大单号。晚结束的旧核对发单时复查此值。
+    base_order_seq = orders.current_max_seq(db)
+
     central = LocalReader()
     store = HttpReader("store", settings.store_url)
-    cinfo = central.open()
-    try:
-        sinfo = store.open()
-    except Exception:
-        central.close()
-        raise
-
-    leaf_prefixes: list[str] = []
-
-    def total_reads() -> int:
-        return central.reads + store.reads
+    sample_trace: dict[str, Any] = {"rounds": 0, "path": [], "same_point_confirmed": False}
+    cinfo: dict[str, Any] = {}
+    sinfo: dict[str, Any] = {}
+    product_ids: list[int] = []
+    c_products: dict[str, dict[str, Any]] = {}
+    s_products: dict[str, dict[str, Any]] = {}
 
     try:
-        root_key = [{"level": 0, "prefix": ""}]
-        cr = central.batch(root_key)[0]
-        sr = store.batch(root_key)[0]
+        scan_attempts = 0
+        while True:
+            scan_attempts += 1
+            try:
+                cinfo, sinfo, sample_trace = _establish_sample(central, store)
+                product_ids, c_products, s_products = _digest_scan(central, store)
+                break
+            except _SnapshotGone as exc:
+                sample_trace.setdefault("snapshot_gone", []).append(str(exc))
+                if scan_attempts >= 2:
+                    current = orders.load_order(db)
+                    raise ReconcileError(
+                        "same_point_unconfirmed",
+                        "核对快照在读取途中失效，无法确认同一时点，已中止；当前单及名单保留",
+                        status_code=409,
+                        extra={
+                            **_read_stats(central, store, sample_trace),
+                            "ok": False, "issued": False,
+                            "order": current, "current_order": current,
+                            "same_point_confirmed": False,
+                        },
+                    ) from exc
+                # 快照丢失：计数已累计，重新夹逼取样后再扫一次（预算仍硬约束 512）
+                continue
 
-        def drill(level: int, prefix: str, ch: dict[str, Any], sh: dict[str, Any]) -> None:
-            if len(leaf_prefixes) > MAX_DIFFERENCES:
-                raise _TooMany(len(leaf_prefixes), [int(p, 16) + 1 for p in leaf_prefixes])
-            if ch["hash"] == sh["hash"]:
-                return
-            keys = _child_keys(level, prefix)
-            ci = central.batch(keys)
-            si = store.batch(keys)
-            if total_reads() > DIGEST_READ_BUDGET:
-                raise _Budget()
-            if level == 2:
-                for a, b in zip(ci, si):
-                    if a["hash"] != b["hash"]:
-                        leaf_prefixes.append(a["prefix"])
-                if len(leaf_prefixes) > MAX_DIFFERENCES:
-                    raise _TooMany(len(leaf_prefixes), [int(p, 16) + 1 for p in leaf_prefixes])
-                return
-            for a, b in zip(ci, si):
-                if a["hash"] != b["hash"]:
-                    drill(level + 1, a["prefix"], a, b)
-                    if len(leaf_prefixes) > MAX_DIFFERENCES:
-                        raise _TooMany(len(leaf_prefixes), [int(p, 16) + 1 for p in leaf_prefixes])
-
-        try:
-            drill(0, "", cr, sr)
-        except _TooMany as exc:
-            stats = _read_stats(central, store)
-            raise ReconcileError(
-                "too_many_differences",
-                f"差异超过 {MAX_DIFFERENCES} 处（至少发现 {exc.count} 处），不自动发单，原单及名单保留",
-                status_code=400,
-                extra={
-                    "diff_count": exc.count,
-                    "partial_product_ids": exc.partial_ids,
-                    "limit_differences": MAX_DIFFERENCES,
-                    **stats,
-                },
-            )
-        except _Budget:
-            stats = _read_stats(central, store)
-            raise ReconcileError(
-                "read_budget_exceeded",
-                f"摘要读取超过 {DIGEST_READ_BUDGET} 条预算，已中止，原单及名单保留",
-                status_code=400,
-                extra=stats,
-            )
-
-        product_ids = sorted({int(p, 16) + 1 for p in leaf_prefixes})
-        # 同一快照内取两边商品实值，保证摘要与名单一致时点
-        c_products = central.products(product_ids) if product_ids else {}
-        s_products = store.products(product_ids) if product_ids else {}
+    except _TooMany as exc:
+        stats = _read_stats(central, store, sample_trace)
+        current = orders.load_order(db)
+        raise ReconcileError(
+            "too_many_differences",
+            f"差异超过 {MAX_DIFFERENCES} 处（至少发现 {exc.count} 处），不自动发单，原单及名单保留",
+            status_code=400,
+            extra={
+                "diff_count": exc.count,
+                "partial_product_ids": exc.partial_ids,
+                "limit_differences": MAX_DIFFERENCES,
+                "order": current,
+                "current_order": current,
+                "central_versions": cinfo,
+                "store_versions": sinfo,
+                **stats,
+            },
+        )
+    except _Budget:
+        stats = _read_stats(central, store, sample_trace)
+        current = orders.load_order(db)
+        raise ReconcileError(
+            "read_budget_exceeded",
+            f"摘要读取超过 {DIGEST_READ_BUDGET} 条预算，已中止，原单及名单保留",
+            status_code=400,
+            extra={
+                **stats,
+                "order": current,
+                "current_order": current,
+                "central_versions": cinfo,
+                "store_versions": sinfo,
+            },
+        )
     finally:
         central.close()
         store.close()
@@ -205,7 +418,8 @@ def run_reconcile(*, issue: bool = True) -> dict[str, Any]:
             kind = "extra_on_store"
         diffs.append({"product_id": pid, "diff_kind": kind, "central": c, "store": s})
 
-    stats = _read_stats(central, store)
+    stats = _read_stats(central, store, sample_trace)
+    fence = {"base_order_seq": base_order_seq, "expected_max_order_seq": base_order_seq}
     result: dict[str, Any] = {
         "ok": True,
         "consistent": len(diffs) == 0,
@@ -215,6 +429,8 @@ def run_reconcile(*, issue: bool = True) -> dict[str, Any]:
         "budget_reads": DIGEST_READ_BUDGET,
         "central_versions": cinfo,
         "store_versions": sinfo,
+        "same_point_confirmed": True,
+        "order_fence": fence,
         **stats,
     }
 
@@ -236,7 +452,32 @@ def run_reconcile(*, issue: bool = True) -> dict[str, Any]:
             store_versions=sinfo,
             diffs=diffs,
             read_stats=stats,
+            expected_max_seq=base_order_seq,
         )
+    except orders.OrderSuperseded as exc:
+        # 晚结束的旧核对：其间已有更新的单发出，绝不替换当前单与名单
+        current = orders.load_order(db)
+        result.update({
+            "ok": False,
+            "issued": False,
+            "superseded": True,
+            "stale_reconcile": True,
+            "order": current,
+            "current_order": current,
+        })
+        raise ReconcileError(
+            "reconcile_superseded",
+            "本次核对开始后已有更新的核对发单生效，晚到的旧结果不再发单/换单，当前单及收银名单保留",
+            status_code=409,
+            extra={
+                **result,
+                **stats,
+                "error_aliases": ["stale_reconcile", "order_superseded", "concurrent_reconcile_conflict"],
+                "base_order_seq": exc.expected_max_seq,
+                "current_max_seq": exc.current_max_seq,
+                "order_fence": {**fence, "current_max_seq": exc.current_max_seq, "superseded": True},
+            },
+        ) from exc
     except RuntimeError as exc:
         # 发单失败：保留原单及名单
         result.update({"ok": False, "issued": False, "order": orders.load_order(db)})
@@ -250,14 +491,19 @@ def run_reconcile(*, issue: bool = True) -> dict[str, Any]:
     result["issued"] = True
     result["order"] = order
     result["active_order_id"] = order["id"]
+    fence["issued_order_seq"] = order["seq"]
     result["message"] = f"发现 {len(diffs)} 处差异，已找齐并发出新单 {order['id']}，新单与名单一并替换"
     return result
 
 
-def _read_stats(central: LocalReader, store: HttpReader) -> dict[str, Any]:
+def _read_stats(
+    central: "LocalReader",
+    store: "HttpReader",
+    sample_trace: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     total = central.reads + store.reads
     empty_total = central.empty_reads + store.empty_reads
-    return {
+    stats: dict[str, Any] = {
         "central_reads": central.reads,
         "store_reads": store.reads,
         "reads_total": total,
@@ -277,6 +523,18 @@ def _read_stats(central: LocalReader, store: HttpReader) -> dict[str, Any]:
         "max_differences": MAX_DIFFERENCES,
         "within_budget": total <= DIGEST_READ_BUDGET,
     }
+    if sample_trace is not None:
+        rounds = int(sample_trace.get("rounds") or 0)
+        stats.update({
+            "sample_rounds": rounds,
+            "sampling_rounds": rounds,
+            "sampling_retries": max(0, rounds - 1),
+            # “重试”口径：重采样轮数 + 快照失效重试，均已体现在累计读数中
+            "retries": max(0, rounds - 1) + len(sample_trace.get("snapshot_gone", []) or []),
+            "same_point_confirmed": bool(sample_trace.get("same_point_confirmed")),
+            "sampling": sample_trace,
+        })
+    return stats
 
 
 # ---------------------------------------------------------------- freshness
